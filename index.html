@@ -8,10 +8,10 @@
   <meta http-equiv="Expires" content="0" />
   <title>AR Parallax Invitation - Countdown & Interactive Venue</title>
 
-  <!-- Elegant Wedding & Display Fonts for Countdown -->
+  <!-- Elegant Wedding & Display Fonts for Couple Title & Countdown -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@700;800&family=Playfair+Display:ital,wght@0,700;0,800;1,700&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@700;800&family=Playfair+Display:ital,wght@0,700;0,800;1,700&family=Tangerine:wght@700&display=swap" rel="stylesheet" />
 
   <style>
     html, body {
@@ -151,20 +151,30 @@
     // =========================================================================
     // === CONFIGURATION: INVITATION & EVENT DETAILS ===========================
     // =========================================================================
-    const eventDate = new Date("2027-02-11T00:00:00+05:30").getTime();
-
     // Event Info for Google Calendar and Apple Calendar
-    const EVENT_TITLE = "Grand Wedding Celebration";
+    const COUPLE_HEADING = "Manjunath weds Pavitra";
+    const EVENT_TITLE = "Manjunath weds Pavitra - Grand Wedding Celebration";
     const EVENT_DESCRIPTION = "Join us to celebrate our special day! Scan the AR invitation for interactive directions and details.";
     const VENUE_NAME = "The Grand Palace, MG Road, Bengaluru";
-    const VENUE_MAPS_URL = "https://maps.google.com/?q=The+Grand+Palace+MG+Road+Bengaluru";
+    const VENUE_MAPS_URL = "https://maps.app.goo.gl/UkZSgtwJdrV1Auzn8";
 
-    // Calendar ISO Date (YYYYMMDDTHHMMSSZ in UTC or local)
-    const EVENT_START_ISO = "20270211T130000Z";
-    const EVENT_END_ISO   = "20270211T180000Z";
+    // Calendar ISO Date (YYYYMMDDTHHMMSSZ in UTC)
+    const EVENT_START_ISO = "20261206T071500Z";
+    const EVENT_END_ISO   = "20261206T113000Z";
+
+    // Derive countdown target timestamp directly from EVENT_START_ISO so timer & calendar stay in sync
+    function parseCompactIsoUtc(iso) {
+      const m = iso.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/);
+      if (!m) return Date.parse(iso);
+      return Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+    }
+    const eventDate = parseCompactIsoUtc(EVENT_START_ISO);
 
     // Zoom scale ratio relative to target marker (1:1.5 zoom)
-    const ZOOM_SCALE = 1.6;
+    const ZOOM_SCALE = 0.8;
+
+    // Upright stage tilt angle measured from the back (+Y) of the card (90 = perpendicular, 80 = tilted 10 deg back)
+    const STAGE_TILT_DEG = 75;
 
     // === 3D POP-UP DIORAMA STAGE CONFIGURATION ===
     // Card marker lies flat on floor / table (XY plane, Z = 0).
@@ -173,24 +183,178 @@
     // facing the user scanning from the bottom (-Y) edge.
 
     // =========================================================================
-    // === CAMERA HD UPGRADE ===================================================
+    // === CAMERA 4:3 OPTIMAL FOV, MAIN-CAMERA SELECTION & AUTO-TUNING =========
     // =========================================================================
-    // Intercept getUserMedia so MindAR requests optimal 720p HD @ 60fps and continuous autofocus.
-    // 720p perfectly matches the compiled 1280x720 target image in targets.mind (1:1 feature scale),
-    // High-performance 720p HD camera constraints (fluid native 60 FPS without CPU bottleneck)
-    if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-      const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
-      navigator.mediaDevices.getUserMedia = function (constraints) {
-        if (constraints && constraints.video) {
-          if (typeof constraints.video === 'object') {
-            constraints.video = {
-              facingMode: 'environment',
-              width: { ideal: 1280 },
-              height: { ideal: 720 }
-            };
+    // Prefer the primary 1x rear ("main") camera instead of ultra-wide/wide-angle,
+    // keeping wide-angle as an automatic fallback, and enforce continuous AF/AE/AWB.
+    async function enableContinuousAutofocus(track) {
+      if (!track || !track.applyConstraints) return;
+      try {
+        const caps = track.getCapabilities ? track.getCapabilities() : {};
+        const adv = {};
+        if (Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous')) {
+          adv.focusMode = 'continuous';
+        }
+        if (Array.isArray(caps.exposureMode) && caps.exposureMode.includes('continuous')) {
+          adv.exposureMode = 'continuous';
+        }
+        if (Array.isArray(caps.whiteBalanceMode) && caps.whiteBalanceMode.includes('continuous')) {
+          adv.whiteBalanceMode = 'continuous';
+        }
+        if (Object.keys(adv).length === 0) return;
+
+        try {
+          await track.applyConstraints({ advanced: [adv] });
+        } catch (combinedErr) {
+          // Fallback to focusMode alone if exposure/whiteBalance constraints are rejected
+          if (adv.focusMode) {
+            await track.applyConstraints({ advanced: [{ focusMode: adv.focusMode }] });
+          } else {
+            throw combinedErr;
           }
         }
-        return origGetUserMedia(constraints);
+      } catch (err) {
+        console.debug('Continuous camera auto-tuning constraint not applied:', err);
+      }
+    }
+
+    function hasAutofocusCapability(track) {
+      if (!track || !track.getCapabilities) return true;
+      const caps = track.getCapabilities();
+      // Browsers like iOS Safari do not expose caps.focusMode; don't penalize the main camera when unknown
+      if (!Array.isArray(caps.focusMode)) return true;
+      if (caps.focusMode.length === 0) return false;
+      return caps.focusMode.includes('continuous') || caps.focusMode.includes('single-shot');
+    }
+
+    function scoreRearCamera(device) {
+      const label = (device.label || '').toLowerCase();
+      if (!label) return 200;
+      if (/tele|telephoto|macro|depth|tof|\bir\b|infrared/i.test(label)) return 400;
+      if (/ultra[\s-]?wide|ultrawide|wide[\s-]?angle|0\.[4-9]x/i.test(label)) return 300;
+      if (/\b(dual|triple|quad)\b/i.test(label)) return 100;
+      if (/\bwide\b/i.test(label) && !/\b(main|primary|standard|1x)\b/i.test(label)) return 250;
+      if (/\b(main|primary|standard|1x)\b/i.test(label) || /^(back|rear)\s*camera$/i.test(label.trim())) return 10;
+
+      const camIndexMatch = label.match(/camera2?\s*(\d+)/i);
+      if (camIndexMatch) {
+        const idx = parseInt(camIndexMatch[1], 10);
+        return idx === 0 ? 10 : 50 + idx;
+      }
+      return 50;
+    }
+
+    async function getRankedRearCameras() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return [];
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const videoInputs = devices.filter(d => d.kind === 'videoinput' && d.deviceId);
+      const nonFront = videoInputs.filter(d => !/front|user|selfie|facetime|facing front/i.test(d.label || ''));
+      const explicitRear = nonFront.filter(d => /back|rear|environment|facing back/i.test(d.label || ''));
+      const candidates = explicitRear.length > 0 ? explicitRear : [];
+      return candidates
+        .map((device, order) => ({ device, score: scoreRearCamera(device), order }))
+        .sort((a, b) => (a.score - b.score) || (a.order - b.order))
+        .map(item => item.device);
+    }
+
+    if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+      const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+      const stopStream = (stream) => {
+        if (stream) stream.getTracks().forEach(t => t.stop());
+      };
+
+      navigator.mediaDevices.getUserMedia = async function (constraints) {
+        if (!constraints || !constraints.video || typeof constraints.video !== 'object' || constraints.video.deviceId) {
+          return origGetUserMedia(constraints);
+        }
+
+        // 4:3 sensor resolution (1280x960) unlocks full uncropped vertical FOV for portrait cards,
+        // triggers MindAR's 512px CropDetector window (4x detection area vs 720p), and 30fps keeps indoor frames bright.
+        const hdBase = {
+          width: { ideal: 1280 },
+          height: { ideal: 960 },
+          frameRate: { ideal: 30, max: 60 }
+        };
+
+        const openWithFallback = async (candidates) => {
+          let fallbackNoAfStream = null;
+          for (let i = 0; i < candidates.length; i++) {
+            const dev = candidates[i];
+            try {
+              const s = await origGetUserMedia({
+                ...constraints,
+                video: { ...hdBase, deviceId: { exact: dev.deviceId } }
+              });
+              const track = s.getVideoTracks()[0];
+              const isSecondary = scoreRearCamera(dev) >= 250;
+              // If main-scored camera lacks autofocus and another non-tele candidate exists, probe next
+              if (!isSecondary && !hasAutofocusCapability(track) && i + 1 < candidates.length && scoreRearCamera(candidates[i + 1]) < 400) {
+                if (!fallbackNoAfStream) {
+                  fallbackNoAfStream = s;
+                } else {
+                  stopStream(s);
+                }
+                await new Promise(r => setTimeout(r, 150));
+                continue;
+              }
+              if (fallbackNoAfStream) stopStream(fallbackNoAfStream);
+              await enableContinuousAutofocus(track);
+              console.info('Selected rear camera:', dev.label || dev.deviceId);
+              return s;
+            } catch (err) {
+              console.debug('Camera candidate failed, trying next fallback:', dev.label || dev.deviceId, err);
+            }
+          }
+          if (fallbackNoAfStream) {
+            await enableContinuousAutofocus(fallbackNoAfStream.getVideoTracks()[0]);
+            return fallbackNoAfStream;
+          }
+          return null;
+        };
+
+        // 1. If permission was already granted, device labels are visible -> go straight to main camera
+        let rankedRear = await getRankedRearCameras();
+        if (rankedRear.length > 0) {
+          const stream = await openWithFallback(rankedRear);
+          if (stream) return stream;
+        }
+
+        // 2. First-run permission prompt (or desktop webcam with no rear labels)
+        const initialStream = await origGetUserMedia({
+          ...constraints,
+          video: { ...hdBase, facingMode: 'environment' }
+        });
+
+        const initialTrack = initialStream.getVideoTracks()[0];
+        const initialDeviceId = initialTrack && initialTrack.getSettings ? initialTrack.getSettings().deviceId : null;
+        rankedRear = await getRankedRearCameras();
+
+        if (rankedRear.length > 1) {
+          const topDevice = rankedRear[0];
+          const isAlreadyTop = initialDeviceId && topDevice.deviceId === initialDeviceId;
+          const needsBetterSwitch = !isAlreadyTop || (!hasAutofocusCapability(initialTrack) && scoreRearCamera(rankedRear[1]) < 400);
+
+          if (needsBetterSwitch) {
+            const ordered = isAlreadyTop
+              ? rankedRear
+              : [topDevice, ...rankedRear.filter(d => d.deviceId !== topDevice.deviceId && d.deviceId !== initialDeviceId)];
+            stopStream(initialStream);
+            await new Promise(r => setTimeout(r, 150));
+            const switched = await openWithFallback(ordered);
+            if (switched) return switched;
+
+            // Final fallback to environment constraint if every explicit deviceId failed
+            const envFallback = await origGetUserMedia({
+              ...constraints,
+              video: { ...hdBase, facingMode: 'environment' }
+            });
+            await enableContinuousAutofocus(envFallback.getVideoTracks()[0]);
+            return envFallback;
+          }
+        }
+
+        await enableContinuousAutofocus(initialTrack);
+        return initialStream;
       };
     }
 
@@ -198,14 +362,14 @@
       // Cache-busting query to guarantee updated assets load immediately without browser cache retention
       const cacheBust = '?v=' + Date.now();
 
-      // 1. Initialize MindAR with Calibrated 30% Damped Motion Stabilization
+      // 1. Initialize MindAR with Low-Jitter OneEuroFilter & Fast Target Lock-On
       const mindarThree = new window.MINDAR.IMAGE.MindARThree({
         container: document.querySelector("#ar-container"),
         imageTargetSrc: "./assets/targets.mind" + cacheBust,
-        filterMinCF: 0.0005,     // Calibrated cutoff: blocks 99%+ of OpenCV tremor
-        filterBeta: 0.055,       // Calibrated for exact ~30% smooth cinematic damping
-        missTolerance: 12,       // Prevents card flicker at steep angles
-        warmupTolerance: 2       // Fast target lock-on (2 frames ~33ms)
+        filterMinCF: 0.0001,     // Strong static noise suppression
+        filterBeta: 0.001,       // Prevents pixel-scaled matrix jitter from bypassing OneEuroFilter
+        missTolerance: 15,       // Prevents card drop at steep angles or momentary blur
+        warmupTolerance: 1       // Lock on after 2 consecutive matched frames (~33-66ms)
       });
 
       const { renderer, scene, camera } = mindarThree;
@@ -242,6 +406,20 @@
       ]);
 
       const [backgroundTexture, foregroundTexture] = textures;
+
+      // Bias MindAR's CropDetector toward the center of the frame every alternate scan
+      // (instead of scanning center only 1/9th of the time), while still sweeping all outer regions.
+      const cropDetector = mindarThree.controller && mindarThree.controller.cropDetector;
+      if (cropDetector && typeof cropDetector.detectMoving === 'function') {
+        const origDetectMoving = cropDetector.detectMoving.bind(cropDetector);
+        const centerBiasedPattern = [4, 1, 4, 7, 4, 3, 4, 5, 4, 0, 4, 2, 4, 6, 4, 8];
+        let scanStep = 0;
+        cropDetector.detectMoving = (inputTensor) => {
+          cropDetector.lastRandomIndex = centerBiasedPattern[scanStep % centerBiasedPattern.length];
+          scanStep = (scanStep + 1) % centerBiasedPattern.length;
+          return origDetectMoving(inputTensor);
+        };
+      }
 
       // === HIGH QUALITY TEXTURE & RENDERER OPTIMIZATIONS ===
       // Set optimal pixel ratio for razor-sharp rendering without GPU thermal throttling
@@ -300,6 +478,8 @@
         0xFFFFFF  // Sparkle White
       ];
 
+      const STAGE_TILT_RAD = THREE.MathUtils.degToRad(STAGE_TILT_DEG);
+
       const fireworksGroup = new THREE.Group();
       group.add(fireworksGroup);
 
@@ -325,7 +505,7 @@
 
         for (let s = 0; s < SPARKS_PER_BURST; s++) {
           const mesh = new THREE.Mesh(sparkGeom, fMaterial);
-          mesh.rotation.set(Math.PI / 2, 0, 0); // Face viewer looking from -Y
+          mesh.rotation.set(STAGE_TILT_RAD, 0, 0); // Face viewer looking from -Y
           mesh.renderOrder = 0; // Drawn behind the background plane
           mesh.visible = false;
           fireworksGroup.add(mesh);
@@ -356,7 +536,7 @@
         fw.velocities = [];
         for (let s = 0; s < SPARKS_PER_BURST; s++) {
           const spark = fw.sparks[s];
-          spark.rotation.set(Math.PI / 2, 0, 0);
+          spark.rotation.set(STAGE_TILT_RAD, 0, 0);
           spark.position.set(fw.originX, fw.originY, fw.originZ);
           spark.visible = true;
 
@@ -400,8 +580,8 @@
         side: THREE.DoubleSide
       });
       const bgPlane = new THREE.Mesh(bgGeometry, bgMaterial);
-      // Perpendicular upright standing backdrop wall
-      bgPlane.rotation.set(Math.PI / 2, 0, 0);
+      // Standing backdrop wall tilted by STAGE_TILT_DEG from back (+Y)
+      bgPlane.rotation.set(STAGE_TILT_RAD, 0, 0);
       const bgPosY = (cardHeight / 2) - 0.25; // Background standing at (+cardHeight / 2) - 0.25
       const bgPosZ = cardHeight / 2; // Base touches floor Z=0, top reaches Z=cardHeight
       bgPlane.position.set(0, bgPosY, bgPosZ);
@@ -429,16 +609,110 @@
         side: THREE.DoubleSide
       });
       const fgPlane = new THREE.Mesh(fgGeometry, fgMaterial);
-      fgPlane.rotation.set(Math.PI / 2, 0, 0);
+      fgPlane.rotation.set(STAGE_TILT_RAD, 0, 0);
       const fgPosY = (cardHeight / 2) - 0.60; // Foreground standing at (+cardHeight / 2) - 0.6
-      const fgPosZ = (fgHeight / 2) + 0.10; // Base elevated 0.10 above card floor
-      fgPlane.position.set(0, fgPosY, fgPosZ);
-      fgPlane.renderOrder = 2;
+      const fgBaseZ = (fgHeight / 2) + 0.25;
+      fgPlane.position.set(0, fgPosY, fgBaseZ);
+      fgPlane.renderOrder = 3;
       group.add(fgPlane);
 
-      // 6. Single-Line Luxury Countdown Canvas Texture (Horizontal format, bold outlined luxury font without background)
+      // 5b. Couple Name Banner ("Manjunath weds Pavitra") between Background & Portrait, placed above Portrait
+      const coupleCanvas = document.createElement('canvas');
+      const ccw = 1280, cch = 260;
+      coupleCanvas.width = ccw;
+      coupleCanvas.height = cch;
+      const cCtx = coupleCanvas.getContext('2d');
+
+      function drawCoupleHeadingToCanvas() {
+        cCtx.clearRect(0, 0, ccw, cch);
+
+        const cx = ccw / 2;
+        const cy = cch / 2;
+
+        // Soft dark vignette halo behind calligraphy for high contrast over bright backdrops/fireworks
+        const pillGlow = cCtx.createRadialGradient(cx, cy, 30, cx, cy, ccw * 0.46);
+        pillGlow.addColorStop(0.0, 'rgba(14, 7, 3, 0.56)');
+        pillGlow.addColorStop(0.65, 'rgba(14, 7, 3, 0.24)');
+        pillGlow.addColorStop(1.0, 'rgba(14, 7, 3, 0)');
+        cCtx.save();
+        cCtx.translate(cx, cy);
+        cCtx.scale(1.0, 0.28);
+        cCtx.fillStyle = pillGlow;
+        cCtx.beginPath();
+        cCtx.arc(0, 0, ccw * 0.46, 0, Math.PI * 2);
+        cCtx.fill();
+        cCtx.restore();
+
+        // Auto-fit Tangerine script size cleanly inside canvas bounds
+        let fontSize = 132;
+        do {
+          cCtx.font = `700 ${fontSize}px "Tangerine", "Playfair Display", cursive`;
+          if (cCtx.measureText(COUPLE_HEADING).width <= ccw - 110) break;
+          fontSize -= 4;
+        } while (fontSize > 72);
+
+        cCtx.textAlign = 'center';
+        cCtx.textBaseline = 'middle';
+
+        // Luminous warm ivory-to-gold gradient fill
+        const grad = cCtx.createLinearGradient(0, cy - 60, 0, cy + 60);
+        grad.addColorStop(0.0, '#FFFFFF');
+        grad.addColorStop(0.30, '#FFF6C8');
+        grad.addColorStop(0.68, '#FFD859');
+        grad.addColorStop(1.0, '#E5A100');
+
+        // Deep outer shadow aura
+        cCtx.save();
+        cCtx.shadowColor = 'rgba(0, 0, 0, 0.98)';
+        cCtx.shadowBlur = 20;
+        cCtx.shadowOffsetX = 0;
+        cCtx.shadowOffsetY = 4;
+        cCtx.lineWidth = 14;
+        cCtx.lineJoin = 'round';
+        cCtx.miterLimit = 2;
+        cCtx.strokeStyle = '#140902';
+        cCtx.strokeText(COUPLE_HEADING, cx, cy);
+        cCtx.restore();
+
+        // Crisp dark outline around thin calligraphy strokes
+        cCtx.lineWidth = 7;
+        cCtx.lineJoin = 'round';
+        cCtx.miterLimit = 2;
+        cCtx.strokeStyle = '#0B0501';
+        cCtx.strokeText(COUPLE_HEADING, cx, cy);
+
+        // Embossed gold leaf fill
+        cCtx.fillStyle = grad;
+        cCtx.fillText(COUPLE_HEADING, cx, cy);
+      }
+
+      const coupleTexture = new THREE.CanvasTexture(coupleCanvas);
+      coupleTexture.encoding = THREE.sRGBEncoding;
+      coupleTexture.anisotropy = maxAnisotropy;
+      coupleTexture.minFilter = THREE.LinearFilter;
+      coupleTexture.generateMipmaps = false;
+
+      const couplePlaneWidth = cardWidth * 1.12;
+      const couplePlaneHeight = couplePlaneWidth * (cch / ccw);
+      const couplePlaneGeometry = new THREE.PlaneGeometry(couplePlaneWidth, couplePlaneHeight);
+      const couplePlaneMaterial = new THREE.MeshBasicMaterial({
+        map: coupleTexture,
+        transparent: true,
+        depthWrite: false,
+        side: THREE.DoubleSide
+      });
+      const couplePlane = new THREE.Mesh(couplePlaneGeometry, couplePlaneMaterial);
+      couplePlane.rotation.set(STAGE_TILT_RAD, 0, 0);
+      // Depth strictly between background (bgPosY) and portrait (fgPosY), placed just above the lowered portrait
+      const couplePosY = (cardHeight / 2) - 0.42;
+      const coupleBaseZ = fgBaseZ + (fgHeight / 2) + (couplePlaneHeight * 0.20) + 0.02;
+      couplePlane.position.set(0, couplePosY, coupleBaseZ);
+      couplePlane.renderOrder = 2;
+      group.add(couplePlane);
+
+      // 6. Single-Line Luxury Countdown Canvas Texture (Larger, high-contrast gold display)
       const textCanvas = document.createElement('canvas');
-      const cw = 1024, ch = 160;
+      const cw = 1280, ch = 220;
       textCanvas.width = cw;
       textCanvas.height = ch;
       const ctx = textCanvas.getContext('2d');
@@ -457,24 +731,30 @@
         const cy = ch / 2;
 
         // Radiant multi-stop metallic gold vertical gradient fill
-        const grad = ctx.createLinearGradient(0, 0, 0, ch);
-        grad.addColorStop(0.0, '#FFFDEB'); // Luminous brilliant highlight
-        grad.addColorStop(0.30, '#FFE875'); // Radiant wedding gold
-        grad.addColorStop(0.65, '#F5BA00'); // Deep amber gold
-        grad.addColorStop(1.0, '#CF9000'); // Warm bronze baseline
+        const grad = ctx.createLinearGradient(0, cy - 36, 0, cy + 36);
+        grad.addColorStop(0.0, '#FFFFFF'); // Crisp bright highlight
+        grad.addColorStop(0.28, '#FFF29C'); // Luminous wedding gold
+        grad.addColorStop(0.65, '#FFC824'); // Rich bright gold
+        grad.addColorStop(1.0, '#DF9800'); // Warm bronze baseline
 
-        // Elegant Serif & Classic Roman font stack (single line, perfectly proportioned)
-        ctx.font = 'bold 44px "Cinzel", "Playfair Display", "Georgia", "Baskerville", serif';
+        // Auto-fit larger Cinzel serif font cleanly within canvas width
+        let fontSize = 54;
+        do {
+          ctx.font = `800 ${fontSize}px "Cinzel", "Playfair Display", "Georgia", "Baskerville", serif`;
+          if (ctx.measureText(line).width <= cw - 72) break;
+          fontSize -= 2;
+        } while (fontSize > 34);
+
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
 
         // Outer Dark Shadow Aura: provides separation and maximum contrast against any busy or light background
         ctx.save();
-        ctx.shadowColor = 'rgba(0, 0, 0, 0.95)';
-        ctx.shadowBlur = 14;
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.98)';
+        ctx.shadowBlur = 18;
         ctx.shadowOffsetX = 0;
-        ctx.shadowOffsetY = 3;
-        ctx.lineWidth = 12;
+        ctx.shadowOffsetY = 4;
+        ctx.lineWidth = 15;
         ctx.lineJoin = 'round';
         ctx.miterLimit = 2;
         ctx.strokeStyle = '#000000';
@@ -482,7 +762,7 @@
         ctx.restore();
 
         // Bold Crisp Outer Border: sharply outlines every curve and serif cleanly
-        ctx.lineWidth = 7;
+        ctx.lineWidth = 9;
         ctx.lineJoin = 'round';
         ctx.miterLimit = 2;
         ctx.strokeStyle = '#000000';
@@ -494,12 +774,14 @@
       }
 
       const textTexture = new THREE.CanvasTexture(textCanvas);
+      textTexture.encoding = THREE.sRGBEncoding;
+      textTexture.anisotropy = maxAnisotropy;
       textTexture.minFilter = THREE.LinearFilter;
       textTexture.generateMipmaps = false;
 
       // Single-line horizontal timer ribbon placed standing upright at the front edge of the stage
-      // Aspect ratio of the 3D plane strictly matches canvas aspect ratio (1024:160) so text NEVER stretches!
-      const textPlaneWidth = cardWidth * 0.92;
+      // Aspect ratio of the 3D plane strictly matches canvas aspect ratio (1280:220) so text NEVER stretches!
+      const textPlaneWidth = cardWidth * 1.06;
       const textPlaneHeight = textPlaneWidth * (ch / cw); // Exact isotropic ratio (never stretched)
       const textPlaneGeometry = new THREE.PlaneGeometry(textPlaneWidth, textPlaneHeight);
       const textPlaneMaterial = new THREE.MeshBasicMaterial({
@@ -509,11 +791,11 @@
         side: THREE.DoubleSide
       });
       const textPlane = new THREE.Mesh(textPlaneGeometry, textPlaneMaterial);
-      textPlane.rotation.set(Math.PI / 2, 0, 0);
+      textPlane.rotation.set(STAGE_TILT_RAD, 0, 0);
       const timerPosY = (cardHeight / 2) - 0.80; // Timer standing at (+cardHeight / 2) - 0.8
-      const timerPosZ = (textPlaneHeight / 2) + 0.15; // Base elevated 0.15 above card floor
-      textPlane.position.set(0, timerPosY, timerPosZ);
-      textPlane.renderOrder = 3;
+      const timerBaseZ = (textPlaneHeight / 2) + 0.30;
+      textPlane.position.set(0, timerPosY, timerBaseZ);
+      textPlane.renderOrder = 4;
       group.add(textPlane);
 
       // =========================================================================
@@ -611,7 +893,7 @@
 
         for (let i = 0; i < count; i++) {
           const mesh = new THREE.Mesh(geom, mat);
-          mesh.rotation.set(Math.PI / 2, 0, 0); // Face viewer looking from -Y
+          mesh.rotation.set(STAGE_TILT_RAD, 0, 0); // Face viewer looking from -Y
           mesh.renderOrder = renderOrder;
 
           const startX = (Math.random() - 0.5) * cardWidth * 1.35;
@@ -706,54 +988,47 @@
 
       const allParticleMeshes = [...layer1, ...layer2, ...layer3, ...layer4];
 
-      // Warm shimmering point light for subtle specular glow on stage
-      const warmLight = new THREE.PointLight(0xffdf88, 1.2, 2.5);
-      warmLight.position.set(0, (cardHeight / 2) - 1.00, cardHeight * 0.65);
-      group.add(warmLight);
-
       // =========================================================================
       // === SMOOTH ZOOM & ACTION BAR REVEAL =====================================
       // =========================================================================
       const actionBar = document.getElementById('action-bar');
-      group.scale.set(0.001, 0.001, 0.001);
+      let targetZoomScale = 0.001;
+      let currentZoomScale = 0.001;
+      let lastFrameTime = 0;
+      group.scale.setScalar(currentZoomScale);
+
+      const setActionBarVisible = (visible) => {
+        if (!actionBar) return;
+        actionBar.classList.toggle('visible', visible);
+        actionBar.classList.toggle('hidden', !visible);
+      };
 
       anchor.onTargetFound = () => {
-        isFirstTrackingFrame = true;
-        smoothGroup.visible = true;
-
-        // Reveal action bar buttons smoothly
-        if (actionBar) {
-          actionBar.classList.remove('hidden');
-          actionBar.classList.add('visible');
+        if (!smoothGroup.visible) {
+          isFirstTrackingFrame = true;
+          currentZoomScale = 0.001;
         }
-
-        const duration = 250;
-        const startTime = performance.now();
-        const animate = (now) => {
-          const t = Math.min((now - startTime) / duration, 1);
-          const ease = 1 - Math.pow(1 - t, 3);
-          const scale = 0.001 + (ZOOM_SCALE - 0.001) * ease;
-          group.scale.setScalar(scale);
-          if (t < 1) requestAnimationFrame(animate);
-        };
-        requestAnimationFrame(animate);
+        smoothGroup.visible = true;
+        targetZoomScale = ZOOM_SCALE;
+        setActionBarVisible(true);
       };
 
       anchor.onTargetLost = () => {
-        // Keep smoothGroup visible through lostFrameGrace; hide action bar
-        if (actionBar) {
-          actionBar.classList.remove('visible');
-          actionBar.classList.add('hidden');
-        }
+        // Keep smoothGroup visible through lostFrameGrace; action bar hides once grace expires
       };
 
-      // 8. Three.js render loop with dual-stage adaptive stabilization, floating & particle depth animation
+      // 8. Three.js render loop with scale-normalized stabilization, deadband & frame-rate-independent animations
       renderer.setAnimationLoop((time) => {
+        const dt = lastFrameTime > 0 ? Math.min(0.05, Math.max(0.001, (time - lastFrameTime) / 1000)) : (1 / 60);
+        const dt60 = dt * 60;
+        lastFrameTime = time;
+
         const isCurrentlyTracked = anchor.group.visible;
 
         if (isCurrentlyTracked) {
           lostFrameGrace = MAX_GRACE_FRAMES;
           smoothGroup.visible = true;
+          setActionBarVisible(true);
         } else if (lostFrameGrace > 0) {
           lostFrameGrace--;
           // Retain last known stable smoothed pose across momentary frame drops
@@ -761,12 +1036,23 @@
         } else {
           smoothGroup.visible = false;
           isFirstTrackingFrame = true;
+          currentZoomScale = 0.001;
+          targetZoomScale = 0.001;
+          group.scale.setScalar(currentZoomScale);
+          setActionBarVisible(false);
           renderer.render(scene, camera);
           return;
         }
 
+        // Smooth pop-up scale animation driven inside main render loop (no overlapping rAF loops)
+        if (Math.abs(targetZoomScale - currentZoomScale) > 0.0005) {
+          const zoomAlpha = 1 - Math.exp(-14 * dt);
+          currentZoomScale += (targetZoomScale - currentZoomScale) * zoomAlpha;
+          group.scale.setScalar(currentZoomScale);
+        }
+
         if (isCurrentlyTracked) {
-          // Decompose MindAR's raw tracked anchor pose from opencv
+          // Decompose MindAR's raw tracked anchor pose
           anchor.group.matrix.decompose(rawPos, rawQuat, rawScale);
           rawQuat.normalize();
 
@@ -789,23 +1075,27 @@
               rawQuat.copy(smoothGroup.quaternion);
             }
 
-            const posDelta = smoothGroup.position.distanceTo(rawPos);
+            // MindAR's postMatrix scales world coordinates by targetWidth (~1149),
+            // so normalize position delta by rawScale.x to measure in card-width units.
+            const targetScale = Math.max(1e-3, rawScale.x);
+            const normPosDelta = smoothGroup.position.distanceTo(rawPos) / targetScale;
             const angleDelta = smoothGroup.quaternion.angleTo(rawQuat);
 
             // 2. Large jump check: rapid phone sweep across room
-            if (posDelta > 0.50 || angleDelta > 0.85) {
+            if (normPosDelta > 0.65 || angleDelta > 0.90) {
               smoothGroup.position.copy(rawPos);
               smoothGroup.quaternion.copy(rawQuat);
               smoothGroup.scale.copy(rawScale);
-            } else {
-              // Stage 2 Smooth Cinematic Damping (Calibrated for ~30% Balanced Smoothing)
-              // Position: smooth baseline 0.18, ramping smoothly up to 0.55 on deliberate moves
-              const posT = Math.min(1.0, Math.max(0.0, (posDelta - 0.003) / 0.04));
-              const posAlpha = 0.18 + (0.55 - 0.18) * (posT * posT);
+            } else if (normPosDelta > 0.0025 || angleDelta > 0.0045) {
+              // 3. Soft-deadband + dt-normalized exponential smoothing:
+              // Suppresses micro-jitter when still while staying responsive on deliberate motion.
+              const posT = Math.min(1.0, Math.max(0.0, (normPosDelta - 0.0025) / 0.045));
+              const posRate = 1.6 + (18.0 - 1.6) * (posT * posT);
+              const posAlpha = 1 - Math.exp(-posRate * dt);
 
-              // Rotation: smooth baseline 0.10, ramping smoothly up to 0.48 on phone tilts
-              const rotT = Math.min(1.0, Math.max(0.0, (angleDelta - 0.004) / 0.04));
-              const rotAlpha = 0.10 + (0.48 - 0.10) * (rotT * rotT);
+              const rotT = Math.min(1.0, Math.max(0.0, (angleDelta - 0.0045) / 0.06));
+              const rotRate = 1.2 + (15.0 - 1.2) * (rotT * rotT);
+              const rotAlpha = 1 - Math.exp(-rotRate * dt);
 
               smoothGroup.position.lerp(rawPos, posAlpha);
               smoothGroup.quaternion.slerp(rawQuat, rotAlpha);
@@ -817,41 +1107,43 @@
         const t = time * 0.0025;
         // Synchronized calm hovering float along Z (unified diorama breathing without shearing)
         const hoverZ = Math.sin(t * 0.4) * 0.002;
-        bgPlane.position.z = (cardHeight / 2) + hoverZ;
-        fgPlane.position.z = (fgHeight / 2) + 0.25 + hoverZ;
-        textPlane.position.z = (textPlaneHeight / 2) + 0.2 + hoverZ;
+        bgPlane.position.z = bgPosZ + hoverZ;
+        couplePlane.position.z = coupleBaseZ + hoverZ;
+        fgPlane.position.z = fgBaseZ + hoverZ;
+        textPlane.position.z = timerBaseZ + hoverZ;
 
         // Animate celebratory fireworks behind the card
         for (let f = 0; f < fireworks.length; f++) {
           const fw = fireworks[f];
           if (fw.delay > 0) {
-            fw.delay--;
+            fw.delay -= dt60;
             continue;
           }
 
           if (fw.progress >= 1.0) {
             spawnFirework(fw);
           } else {
-            fw.progress += 0.016;
+            fw.progress += 0.016 * dt60;
 
             const alpha = Math.max(0, 1.0 - fw.progress);
             const twinkle = 0.8 + Math.sin(fw.progress * 28) * 0.2;
             fw.material.opacity = Math.pow(alpha, 1.4) * twinkle;
 
+            const drag = Math.pow(0.965, dt60);
             for (let s = 0; s < SPARKS_PER_BURST; s++) {
               const spark = fw.sparks[s];
               const vel = fw.velocities[s];
               if (!vel) continue;
 
-              spark.position.x += vel.vx;
-              spark.position.y += vel.vy;
-              spark.position.z += vel.vz;
+              spark.position.x += vel.vx * dt60;
+              spark.position.y += vel.vy * dt60;
+              spark.position.z += vel.vz * dt60;
 
               // Physics: downward gravity curve along Z (towards floor) + air drag
-              vel.vz -= 0.00018;
-              vel.vx *= 0.965;
-              vel.vy *= 0.965;
-              vel.vz *= 0.965;
+              vel.vz -= 0.00018 * dt60;
+              vel.vx *= drag;
+              vel.vy *= drag;
+              vel.vz *= drag;
 
               const sc = Math.max(0.2, alpha);
               spark.scale.set(sc, sc, 1);
@@ -870,12 +1162,12 @@
         for (let i = 0; i < allParticleMeshes.length; i++) {
           const p = allParticleMeshes[i];
           // Drift upward into the sky (+Z)
-          p.mesh.position.z += p.speedZ;
+          p.mesh.position.z += p.speedZ * dt60;
           // Gentle horizontal sway (X) and stage depth sway (Y)
-          p.mesh.position.x += Math.sin(t * p.freqX + p.phaseX) * p.amplitudeX;
-          p.mesh.position.y += Math.cos(t * p.freqY + p.phaseY) * p.amplitudeY;
+          p.mesh.position.x += Math.sin(t * p.freqX + p.phaseX) * p.amplitudeX * dt60;
+          p.mesh.position.y += Math.cos(t * p.freqY + p.phaseY) * p.amplitudeY * dt60;
           // Twinkle rotation
-          p.mesh.rotation.z += p.spinSpeed;
+          p.mesh.rotation.z += p.spinSpeed * dt60;
           // Twinkle size pulsation
           const s = 1.0 + Math.sin(t * p.pulseFreq + p.phasePulse) * 0.14;
           p.mesh.scale.set(s, s, 1);
@@ -914,10 +1206,21 @@
         textTexture.needsUpdate = true;
       }
 
+      function renderCoupleHeading() {
+        drawCoupleHeadingToCanvas();
+        coupleTexture.needsUpdate = true;
+      }
+
+      renderCoupleHeading();
       tickCountdown();
       setInterval(tickCountdown, 1000);
-      if (document.fonts && document.fonts.ready) {
-        document.fonts.ready.then(() => {
+      if (document.fonts) {
+        Promise.all([
+          document.fonts.load('700 132px "Tangerine"').catch(() => {}),
+          document.fonts.load('800 54px "Cinzel"').catch(() => {}),
+          document.fonts.ready
+        ]).then(() => {
+          renderCoupleHeading();
           tickCountdown();
         });
       }
@@ -983,8 +1286,25 @@
       // =========================================================================
       // === TAP TO FOCUS (Viewfinder reticle & camera hardware autofocus) =======
       // =========================================================================
+      const getActiveVideoTrack = () => {
+        const videoEl = mindarThree.video || document.querySelector('#ar-container video');
+        const stream = videoEl ? videoEl.srcObject : null;
+        return { videoEl, track: stream ? stream.getVideoTracks()[0] : null };
+      };
+
+      // Ensure continuous autofocus is active once MindAR attaches the video stream and when returning to the tab
+      const { track: startupTrack } = getActiveVideoTrack();
+      await enableContinuousAutofocus(startupTrack);
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) {
+          const { track } = getActiveVideoTrack();
+          enableContinuousAutofocus(track);
+        }
+      });
+
       const reticle = document.getElementById('focus-reticle');
       let focusTimeout;
+      let focusRestoreTimeout;
 
       function triggerFocusUI(x, y) {
         if (!reticle) return;
@@ -1005,34 +1325,51 @@
 
         triggerFocusUI(e.clientX, e.clientY);
 
-        const stream = mindarThree.video ? mindarThree.video.srcObject : null;
-        const track = stream ? stream.getVideoTracks()[0] : null;
+        const { videoEl, track } = getActiveVideoTrack();
         if (!track || !track.applyConstraints) return;
 
         try {
           const caps = track.getCapabilities ? track.getCapabilities() : {};
+          const modes = Array.isArray(caps.focusMode) ? caps.focusMode : [];
+          const targetMode = modes.includes('single-shot')
+            ? 'single-shot'
+            : (modes.includes('continuous') ? 'continuous' : null);
+
+          if (!targetMode && !caps.pointsOfInterest) return;
+
           const adv = {};
+          if (targetMode) adv.focusMode = targetMode;
 
           if (caps.pointsOfInterest) {
+            const rect = videoEl ? videoEl.getBoundingClientRect() : null;
+            const normX = rect && rect.width > 0
+              ? (e.clientX - rect.left) / rect.width
+              : e.clientX / window.innerWidth;
+            const normY = rect && rect.height > 0
+              ? (e.clientY - rect.top) / rect.height
+              : e.clientY / window.innerHeight;
             adv.pointsOfInterest = [{
-              x: e.clientX / window.innerWidth,
-              y: e.clientY / window.innerHeight
+              x: Math.min(1, Math.max(0, normX)),
+              y: Math.min(1, Math.max(0, normY))
             }];
           }
 
-          if (caps.focusMode && caps.focusMode.includes('single-shot')) {
-            adv.focusMode = 'single-shot';
-          } else if (caps.focusMode && caps.focusMode.includes('continuous')) {
-            adv.focusMode = 'continuous';
+          try {
+            await track.applyConstraints({ advanced: [adv] });
+          } catch (poiErr) {
+            // Some camera drivers reject pointsOfInterest even when advertised; retry with focusMode alone
+            if (targetMode && adv.pointsOfInterest) {
+              await track.applyConstraints({ advanced: [{ focusMode: targetMode }] });
+            } else {
+              throw poiErr;
+            }
           }
 
-          if (Object.keys(adv).length > 0) {
-            await track.applyConstraints({ advanced: [adv] });
-            if (adv.focusMode === 'single-shot' && caps.focusMode && caps.focusMode.includes('continuous')) {
-              setTimeout(() => {
-                track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
-              }, 1000);
-            }
+          if (targetMode === 'single-shot' && modes.includes('continuous')) {
+            clearTimeout(focusRestoreTimeout);
+            focusRestoreTimeout = setTimeout(() => {
+              track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+            }, 1200);
           }
         } catch (err) {
           console.debug('Tap to focus constraint error:', err);
